@@ -1,0 +1,10 @@
+title       = "gcd"
+baseURL     = "https://gcd-cli.tamnd.com/"
+description = "Query the Grand Comics Database"
+contentDir  = "content"
+outputDir   = "public"
+theme       = "tago-doks"
+syntaxHighlight = "true"
+
+[params]
+github = "https://github.com/tamnd/gcd-cli"
