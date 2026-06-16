@@ -1,70 +1,108 @@
 // Package gcd is the library behind the gcd command line:
-// the HTTP client, request shaping, and the typed data models for gcd.
+// the HTTP client, pacing, and the typed data models for the
+// Grand Comics Database public JSON API at www.comics.org.
 //
-// The Client here is the spine every command shares. It sets a real
-// User-Agent, paces requests so a busy session stays polite, and retries the
-// transient failures (429 and 5xx) that any public site throws under load.
-// Build your endpoint calls and JSON decoding on top of it.
+// The GCD API is open: no API key, no auth. The site is behind
+// Cloudflare; requests from non-residential IPs may be challenged.
+// This client paces requests and retries transient failures.
 package gcd
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
+	"net/url"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
-// DefaultUserAgent identifies the client to gcd. A real, honest
-// User-Agent is both polite and the thing most likely to keep you unblocked.
-const DefaultUserAgent = "gcd/dev (+https://github.com/tamnd/gcd-cli)"
+// Host is the GCD hostname.
+const Host = "www.comics.org"
 
-// Host is the site this client talks to, and the host the URI driver in
-// domain.go claims. The scaffold points it at gcd.com; change it once you
-// know the real endpoints you want to read.
-const Host = "gcd.com"
-
-// BaseURL is the root every request is built from.
+// BaseURL is the root every API request is built from.
 const BaseURL = "https://" + Host
 
-// Client talks to gcd over HTTP.
-type Client struct {
-	HTTP      *http.Client
-	UserAgent string
-	// Rate is the minimum gap between requests. Zero means no pacing.
-	Rate    time.Duration
-	Retries int
+// DefaultUserAgent identifies the client to the GCD server.
+const DefaultUserAgent = "gcd-cli/dev (+https://github.com/tamnd/gcd-cli)"
 
-	last time.Time
+// ErrNotFound is returned when the GCD API returns an empty result for a resource.
+var ErrNotFound = errors.New("not found")
+
+// ErrCloudflare is returned when the GCD server returns a Cloudflare challenge page.
+var ErrCloudflare = errors.New("comics.org returned a Cloudflare challenge; try again from a residential IP")
+
+// Config holds constructor parameters for Client.
+type Config struct {
+	BaseURL   string
+	UserAgent string
+	Rate      time.Duration
+	Retries   int
+	Timeout   time.Duration
 }
 
-// NewClient returns a Client with sensible defaults: a 30s timeout, a 200ms
-// minimum gap between requests, and five retries on transient errors.
-func NewClient() *Client {
-	return &Client{
-		HTTP:      &http.Client{Timeout: 30 * time.Second},
+// DefaultConfig returns sensible defaults for the GCD API.
+func DefaultConfig() Config {
+	return Config{
+		BaseURL:   BaseURL,
 		UserAgent: DefaultUserAgent,
-		Rate:      200 * time.Millisecond,
-		Retries:   5,
+		Rate:      500 * time.Millisecond,
+		Retries:   3,
+		Timeout:   30 * time.Second,
 	}
 }
 
-// Get fetches url and returns the response body. It paces and retries according
-// to the client's settings. The caller owns nothing extra; the body is read
-// fully and closed here.
-func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
+// Client is a rate-limited HTTP client for the GCD JSON API.
+type Client struct {
+	cfg  Config
+	http *http.Client
+	mu   sync.Mutex
+	last time.Time
+}
+
+// NewClient returns a Client configured with cfg.
+func NewClient(cfg Config) *Client {
+	return &Client{
+		cfg:  cfg,
+		http: &http.Client{Timeout: cfg.Timeout},
+	}
+}
+
+// pace blocks until at least cfg.Rate has elapsed since the last request.
+// Must be called before each outgoing request with mu held if needed;
+// here it acquires mu itself so callers do not need to.
+func (c *Client) pace() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cfg.Rate <= 0 {
+		return
+	}
+	if wait := c.cfg.Rate - time.Since(c.last); wait > 0 {
+		time.Sleep(wait)
+	}
+	c.last = time.Now()
+}
+
+// get fetches a URL with retries on transient errors.
+func (c *Client) get(ctx context.Context, rawURL string) ([]byte, error) {
 	var lastErr error
-	for attempt := 0; attempt <= c.Retries; attempt++ {
+	for attempt := 0; attempt <= c.cfg.Retries; attempt++ {
 		if attempt > 0 {
+			wait := time.Duration(attempt) * 500 * time.Millisecond
+			if wait > 5*time.Second {
+				wait = 5 * time.Second
+			}
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
-			case <-time.After(backoff(attempt)):
+			case <-time.After(wait):
 			}
 		}
-		body, retry, err := c.do(ctx, url)
+		body, retry, err := c.do(ctx, rawURL)
 		if err == nil {
 			return body, nil
 		}
@@ -73,18 +111,19 @@ func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
 			return nil, err
 		}
 	}
-	return nil, fmt.Errorf("get %s: %w", url, lastErr)
+	return nil, fmt.Errorf("get %s: %w", rawURL, lastErr)
 }
 
-func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, err error) {
+func (c *Client) do(ctx context.Context, rawURL string) ([]byte, bool, error) {
 	c.pace()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, false, err
 	}
-	req.Header.Set("User-Agent", c.UserAgent)
+	req.Header.Set("User-Agent", c.cfg.UserAgent)
+	req.Header.Set("Accept", "application/json")
 
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, true, err
 	}
@@ -93,108 +132,288 @@ func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, e
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 		return nil, true, fmt.Errorf("http %d", resp.StatusCode)
 	}
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, false, ErrNotFound
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, false, fmt.Errorf("http %d", resp.StatusCode)
 	}
 
-	b, err := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
 		return nil, true, err
 	}
+
+	// Detect Cloudflare challenge page.
+	if isCloudflare(b) {
+		return nil, false, ErrCloudflare
+	}
+
 	return b, false, nil
 }
 
-// pace blocks until at least Rate has passed since the previous request.
-func (c *Client) pace() {
-	if c.Rate <= 0 {
-		return
-	}
-	if wait := c.Rate - time.Since(c.last); wait > 0 {
-		time.Sleep(wait)
-	}
-	c.last = time.Now()
+// isCloudflare detects a Cloudflare HTML challenge response.
+func isCloudflare(body []byte) bool {
+	s := string(body[:min(len(body), 512)])
+	return strings.Contains(s, "cf-browser-verification") ||
+		(strings.HasPrefix(s, "<!DOCTYPE") && strings.Contains(s, "Just a moment"))
 }
 
-func backoff(attempt int) time.Duration {
-	d := time.Duration(attempt) * 500 * time.Millisecond
-	if d > 5*time.Second {
-		d = 5 * time.Second
+func min(a, b int) int {
+	if a < b {
+		return a
 	}
-	return d
+	return b
 }
 
-// Page is the scaffold's one example record: a single page, addressed by the
-// path that names it on gcd.com. It is a stand-in for the typed records you
-// will model from the real gcd endpoints. The kit struct tags make it
-// addressable as a resource URI (see domain.go): ID is the URI id, and Body is
-// the long text `gcd cat` and the Markdown export print.
-type Page struct {
-	ID    string `json:"id" kit:"id"`
-	URL   string `json:"url"`
-	Title string `json:"title,omitempty"`
-	Body  string `json:"body,omitempty" kit:"body"`
-}
-
-// GetPage fetches one page by its path (for example "wiki/Go") and returns it as
-// a record. The scaffold keeps a plain-text preview of the response as the body;
-// replace the parsing with the real fields once you know the endpoint's shape.
-func (c *Client) GetPage(ctx context.Context, path string) (*Page, error) {
-	path = strings.Trim(path, "/")
-	url := BaseURL + "/" + path
-	body, err := c.Get(ctx, url)
+// getJSON fetches a URL and JSON-decodes the response body into v.
+func (c *Client) getJSON(ctx context.Context, rawURL string, v any) error {
+	body, err := c.get(ctx, rawURL)
 	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(body, v); err != nil {
+		return fmt.Errorf("decode %s: %w", rawURL, err)
+	}
+	return nil
+}
+
+// ---- API types ----
+
+// Country is a GCD country record.
+type Country struct {
+	ID   int    `json:"id"`
+	Code string `json:"code"`
+	Name string `json:"name"`
+}
+
+// Language is a GCD language record.
+type Language struct {
+	ID   int    `json:"id"`
+	Code string `json:"code"`
+	Name string `json:"name"`
+}
+
+// PublisherStub is the publisher embedded in search and series results.
+type PublisherStub struct {
+	ID   int    `json:"id"`
+	Name string `json:"name"`
+}
+
+// searchResponse is the paginated list wrapper the GCD search API returns.
+type searchResponse[T any] struct {
+	Count    int    `json:"count"`
+	Next     string `json:"next"`
+	Previous string `json:"previous"`
+	Results  []T    `json:"results"`
+}
+
+// rawSeries is the JSON shape of a series in a search or list result.
+type rawSeries struct {
+	ID         int           `json:"id"`
+	Name       string        `json:"name"`
+	YearBegan  int           `json:"year_began"`
+	YearEnded  *int          `json:"year_ended"`
+	IssueCount int           `json:"issue_count"`
+	Publisher  PublisherStub `json:"publisher"`
+	Country    Country       `json:"country"`
+	Language   Language      `json:"language"`
+	URL        string        `json:"url"`
+}
+
+// rawIssue is the JSON shape of an issue in a series issues list.
+type rawIssue struct {
+	ID              int    `json:"id"`
+	Number          string `json:"number"`
+	Title           string `json:"title"`
+	PublicationDate string `json:"publication_date"`
+	OnSaleDate      string `json:"on_sale_date"`
+	Price           string `json:"price"`
+	PageCount       *int   `json:"page_count"`
+	CoverDate       string `json:"cover_date"`
+	URL             string `json:"url"`
+}
+
+// rawPublisher is the JSON shape of a publisher detail.
+type rawPublisher struct {
+	ID          int     `json:"id"`
+	Name        string  `json:"name"`
+	Country     Country `json:"country"`
+	YearBegan   *int    `json:"year_began"`
+	YearEnded   *int    `json:"year_ended"`
+	SeriesCount int     `json:"series_count"`
+	URL         string  `json:"url"`
+}
+
+// ---- Flat row types for rendering ----
+
+// SeriesRow is a flat record suitable for all output formats.
+type SeriesRow struct {
+	ID         int    `json:"id"`
+	Name       string `json:"name"`
+	YearBegan  int    `json:"year_began"`
+	YearEnded  string `json:"year_ended"`
+	IssueCount int    `json:"issue_count"`
+	Publisher  string `json:"publisher"`
+	Country    string `json:"country"`
+	Language   string `json:"language"`
+	URL        string `json:"url"`
+}
+
+// IssueRow is a flat issue record.
+type IssueRow struct {
+	ID              int    `json:"id"`
+	Number          string `json:"number"`
+	Title           string `json:"title"`
+	PublicationDate string `json:"publication_date"`
+	OnSaleDate      string `json:"on_sale_date"`
+	Price           string `json:"price"`
+	PageCount       string `json:"page_count"`
+	CoverDate       string `json:"cover_date"`
+	URL             string `json:"url"`
+}
+
+// PublisherRow is a flat publisher record.
+type PublisherRow struct {
+	ID          int    `json:"id"`
+	Name        string `json:"name"`
+	Country     string `json:"country"`
+	YearBegan   string `json:"year_began"`
+	YearEnded   string `json:"year_ended"`
+	SeriesCount int    `json:"series_count"`
+	URL         string `json:"url"`
+}
+
+// toSeriesRow converts a rawSeries into a SeriesRow.
+func toSeriesRow(r rawSeries) SeriesRow {
+	ye := ""
+	if r.YearEnded != nil {
+		ye = strconv.Itoa(*r.YearEnded)
+	}
+	return SeriesRow{
+		ID:         r.ID,
+		Name:       r.Name,
+		YearBegan:  r.YearBegan,
+		YearEnded:  ye,
+		IssueCount: r.IssueCount,
+		Publisher:  r.Publisher.Name,
+		Country:    r.Country.Name,
+		Language:   r.Language.Name,
+		URL:        r.URL,
+	}
+}
+
+// toIssueRow converts a rawIssue into an IssueRow.
+func toIssueRow(r rawIssue) IssueRow {
+	pc := ""
+	if r.PageCount != nil {
+		pc = strconv.Itoa(*r.PageCount)
+	}
+	return IssueRow{
+		ID:              r.ID,
+		Number:          r.Number,
+		Title:           r.Title,
+		PublicationDate: r.PublicationDate,
+		OnSaleDate:      r.OnSaleDate,
+		Price:           r.Price,
+		PageCount:       pc,
+		CoverDate:       r.CoverDate,
+		URL:             r.URL,
+	}
+}
+
+// toPublisherRow converts a rawPublisher into a PublisherRow.
+func toPublisherRow(r rawPublisher) PublisherRow {
+	yb := ""
+	if r.YearBegan != nil {
+		yb = strconv.Itoa(*r.YearBegan)
+	}
+	ye := ""
+	if r.YearEnded != nil {
+		ye = strconv.Itoa(*r.YearEnded)
+	}
+	return PublisherRow{
+		ID:          r.ID,
+		Name:        r.Name,
+		Country:     r.Country.Name,
+		YearBegan:   yb,
+		YearEnded:   ye,
+		SeriesCount: r.SeriesCount,
+		URL:         r.URL,
+	}
+}
+
+// ---- API methods ----
+
+// SearchSeries searches GCD for series matching q.
+// limit is max results (1-100). offset is the start index for pagination.
+func (c *Client) SearchSeries(ctx context.Context, q string, limit, offset int) ([]SeriesRow, error) {
+	rawURL := c.searchURL("series", q, limit, offset)
+	var resp searchResponse[rawSeries]
+	if err := c.getJSON(ctx, rawURL, &resp); err != nil {
 		return nil, err
 	}
-	return &Page{ID: path, URL: url, Title: path, Body: pageText(body)}, nil
-}
-
-// PageLinks fetches a page and returns the same-host pages it links to, as page
-// stubs. It shows the member-listing pattern the URI driver relies on: every
-// stub carries enough (an id and a URL) to be addressed and followed on its own.
-func (c *Client) PageLinks(ctx context.Context, path string, limit int) ([]*Page, error) {
-	path = strings.Trim(path, "/")
-	body, err := c.Get(ctx, BaseURL+"/"+path)
-	if err != nil {
-		return nil, err
-	}
-	var out []*Page
-	seen := map[string]bool{}
-	for _, p := range linkPaths(body) {
-		if seen[p] {
-			continue
-		}
-		seen[p] = true
-		out = append(out, &Page{ID: p, URL: BaseURL + "/" + p})
-		if limit > 0 && len(out) >= limit {
-			break
-		}
+	out := make([]SeriesRow, len(resp.Results))
+	for i, r := range resp.Results {
+		out[i] = toSeriesRow(r)
 	}
 	return out, nil
 }
 
-var (
-	hrefRE = regexp.MustCompile(`href="(/[^":#?]+)"`)
-	tagRE  = regexp.MustCompile(`<[^>]+>`)
-)
-
-// linkPaths pulls the relative link targets out of an HTML response, so a list
-// op can turn each into an addressable page stub.
-func linkPaths(body []byte) []string {
-	var out []string
-	for _, m := range hrefRE.FindAllSubmatch(body, -1) {
-		if p := strings.Trim(string(m[1]), "/"); p != "" {
-			out = append(out, p)
-		}
+// GetSeries fetches the full detail for a series by its numeric GCD ID.
+func (c *Client) GetSeries(ctx context.Context, id int) (*SeriesRow, error) {
+	rawURL := fmt.Sprintf("%s/series/%d/?format=json", c.cfg.BaseURL, id)
+	var r rawSeries
+	if err := c.getJSON(ctx, rawURL, &r); err != nil {
+		return nil, err
 	}
-	return out
+	row := toSeriesRow(r)
+	return &row, nil
 }
 
-// pageText reduces an HTML response to a short plain-text preview, a stand-in
-// for the typed extract a real endpoint would hand you.
-func pageText(body []byte) string {
-	s := strings.Join(strings.Fields(tagRE.ReplaceAllString(string(body), " ")), " ")
-	if len(s) > 500 {
-		s = s[:500]
+// GetIssues fetches one page of issues for a series.
+// page is 1-indexed. Returns the issues and the total count.
+func (c *Client) GetIssues(ctx context.Context, seriesID, page int) ([]IssueRow, int, error) {
+	if page < 1 {
+		page = 1
 	}
-	return s
+	rawURL := fmt.Sprintf("%s/series/%d/issues/?format=json&page=%d",
+		c.cfg.BaseURL, seriesID, page)
+	var resp searchResponse[rawIssue]
+	if err := c.getJSON(ctx, rawURL, &resp); err != nil {
+		return nil, 0, err
+	}
+	out := make([]IssueRow, len(resp.Results))
+	for i, r := range resp.Results {
+		out[i] = toIssueRow(r)
+	}
+	return out, resp.Count, nil
+}
+
+// GetPublisher fetches details for a publisher by its numeric GCD ID.
+func (c *Client) GetPublisher(ctx context.Context, id int) (*PublisherRow, error) {
+	rawURL := fmt.Sprintf("%s/publisher/%d/?format=json", c.cfg.BaseURL, id)
+	var r rawPublisher
+	if err := c.getJSON(ctx, rawURL, &r); err != nil {
+		return nil, err
+	}
+	row := toPublisherRow(r)
+	return &row, nil
+}
+
+// searchURL builds the GCD search URL.
+func (c *Client) searchURL(typ, q string, limit, offset int) string {
+	if limit <= 0 {
+		limit = 10
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	return fmt.Sprintf("%s/search/json/?q=%s&type=%s&limit=%d&start=%d",
+		c.cfg.BaseURL,
+		url.QueryEscape(q),
+		url.QueryEscape(typ),
+		limit,
+		offset,
+	)
 }
